@@ -264,19 +264,21 @@ def is_ip_literal(h):
 def resolve_allowed(host, port):
     norm = host.strip().lower().rstrip(".")
     if not norm or port not in ALLOWED_PORTS or is_ip_literal(norm) or norm not in ALLOWED_HOSTS:
-        return None
+        return None, 403
     try:
         infos = socket.getaddrinfo(norm, port, type=socket.SOCK_STREAM)
     except OSError:
-        return None
+        return None, 502
     out = []
     for fam, _, _, _, sockaddr in infos:
         ip_str = sockaddr[0]
         ip_obj = ipaddress.ip_address(ip_str)
         if not ip_obj.is_global or ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_reserved:
-            return None
+            return None, 403
         out.append((fam, ip_str))
-    return out or None
+    if not out:
+        return None, 502
+    return out, 200
 
 class Srv(socketserver.ThreadingMixIn, socketserver.TCPServer):
     daemon_threads = True
@@ -303,9 +305,10 @@ class Handler(socketserver.BaseRequestHandler):
             except ValueError:
                 self.request.sendall(b"HTTP/1.1 400 Bad Request\\r\\nConnection: close\\r\\n\\r\\n")
                 return
-            targets = resolve_allowed(host, port)
+            targets, status_code = resolve_allowed(host, port)
             if not targets:
-                self.request.sendall(b"HTTP/1.1 403 Forbidden\\r\\nConnection: close\\r\\n\\r\\n")
+                reason = "Bad Gateway" if status_code == 502 else "Forbidden"
+                self.request.sendall(f"HTTP/1.1 {status_code} {reason}\\r\\nConnection: close\\r\\n\\r\\n".encode("ascii"))
                 return
             up = None
             for fam, ip_str in targets:
@@ -342,7 +345,10 @@ class Handler(socketserver.BaseRequestHandler):
         except OSError:
             return
 
-Srv(("0.0.0.0", 8888), Handler).serve_forever()
+srv = Srv(("0.0.0.0", 8888), Handler)
+sys.stdout.write("PROXY_READY\\n")
+sys.stdout.flush()
+srv.serve_forever()
 """.strip()
 
 
@@ -520,7 +526,9 @@ class DockerWheelDownloader:
                 timeout=15,
                 env=env,
             )
-            time.sleep(0.25)
+            ready, diag = self._wait_for_proxy_ready(proxy_name, env=env)
+            if not ready:
+                return 125, "", diag, False
 
             cmd = self.build_download_args(
                 container_name=container_name,
@@ -559,6 +567,48 @@ class DockerWheelDownloader:
             self._force_remove_container(container_name)
             self._force_remove_container(proxy_name)
             self._force_remove_network(network_name)
+
+    @staticmethod
+    def _wait_for_proxy_ready(
+        proxy_name: str,
+        *,
+        env: dict[str, str],
+        timeout_seconds: float = 5.0,
+        poll_interval_seconds: float = 0.05,
+    ) -> tuple[bool, str]:
+        """Poll until the PyPI allowlist proxy container logs PROXY_READY or exits/times out."""
+        deadline = time.monotonic() + timeout_seconds
+        last_logs = ""
+        while True:
+            logs_proc = subprocess.run(
+                ["docker", "logs", proxy_name],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                env=env,
+            )
+            combined_logs = f"{logs_proc.stdout or ''}\n{logs_proc.stderr or ''}".strip()
+            if combined_logs:
+                last_logs = combined_logs
+            if "PROXY_READY" in (logs_proc.stdout or ""):
+                return True, ""
+
+            inspect_proc = subprocess.run(
+                ["docker", "inspect", "-f", "{{.State.Running}}", proxy_name],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                env=env,
+            )
+            if inspect_proc.returncode == 0 and inspect_proc.stdout.strip().lower() == "false":
+                return False, f"PyPI allowlist proxy exited before becoming ready: {last_logs or 'no output'}"[:500]
+
+            if time.monotonic() >= deadline:
+                return (
+                    False,
+                    f"PyPI allowlist proxy failed to become ready within {timeout_seconds:.1f}s: {last_logs or 'no output'}"[:500],
+                )
+            time.sleep(poll_interval_seconds)
 
     @staticmethod
     def _force_remove_container(container_name: str) -> None:
@@ -657,7 +707,8 @@ class IsolatedWheelDownloader:
         succeeded = False
         try:
             os.chmod(manifest_dir, 0o755)
-            os.chmod(staging_dir, 0o755)
+            # Container runs as 65534:65534 and writes downloaded wheels into /wheels:rw.
+            os.chmod(staging_dir, 0o777)
             (manifest_dir / "resolved-requirements.txt").write_text(
                 "\n".join(canonical_reqs) + "\n",
                 encoding="utf-8",
@@ -740,3 +791,8 @@ class IsolatedWheelDownloader:
             shutil.rmtree(manifest_dir, ignore_errors=True)
             if not succeeded:
                 shutil.rmtree(staging_dir, ignore_errors=True)
+            elif staging_dir.exists():
+                os.chmod(staging_dir, 0o755)
+                for item in staging_dir.iterdir():
+                    if item.is_file():
+                        os.chmod(item, 0o644)
