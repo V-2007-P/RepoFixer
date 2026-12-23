@@ -1,0 +1,82 @@
+name: RepoFixer CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    name: Backend (Python 3.12 + Docker)
+    runs-on: ubuntu-latest
+    env:
+      REPOFIXER_ENV: development
+      ALLOW_EXTERNAL_CODE_EMBEDDING: "false"
+      ALLOW_EXTERNAL_CODE_GENERATION: "false"
+      ALLOW_DEPENDENCY_NETWORK_PROVISIONING: "false"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install backend and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Pre-pull pinned M4 base Python image for --pull=never tests
+        run: |
+          docker info >/dev/null
+          docker pull python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+
+      - name: Run complete backend pytest suite (unit + Docker integration)
+        run: |
+          pytest -ra repofixer/backend/tests
+
+  frontend:
+    name: Frontend (Next.js 15)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: repofixer/frontend
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: repofixer/frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Run Vitest and Node test suites
+        run: npm test -- --run
+
+      - name: Run TypeScript typecheck
+        run: npm run typecheck
+
+      - name: Run ESLint
+        run: npm run lint
+
+      - name: Run Next.js production build
+        run: npm run build

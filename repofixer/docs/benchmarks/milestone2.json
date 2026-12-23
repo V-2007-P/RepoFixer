@@ -1,0 +1,17 @@
+{
+  "version": 2,
+  "description": "Small offline regression corpus. Fixed vectors are test fixtures, not Gemini output or production-quality evidence.",
+  "documents": [
+    {"path": "cache/store.py", "symbol": "repair_cache", "content": "def repair_cache():\n    return rebuild_index()\n", "vector": [0.0, 1.0, 0.0]},
+    {"path": "cache/store.py", "symbol": "Cache.get", "content": "def get(key):\n    return values[key]\n", "vector": [1.0, 0.0, 0.0]},
+    {"path": "auth/tokens.py", "symbol": "validate_token", "content": "def validate_token(token):\n    return token.startswith('safe')\n", "vector": [0.0, 0.0, 1.0]},
+    {"path": "network/retry.py", "symbol": "retry_request", "content": "def retry_request():\n    return backoff()\n", "vector": [0.5, 0.5, 0.0]}
+  ],
+  "queries": [
+    {"id": "lexical-cache", "query": "repair_cache", "vector": [0.0, 1.0, 0.0], "relevant_symbols": ["repair_cache"]},
+    {"id": "semantic-cache", "query": "rebuild a broken cache", "vector": [0.0, 1.0, 0.0], "relevant_symbols": ["repair_cache"]},
+    {"id": "identifier-token", "query": "validate token", "vector": [0.0, 0.0, 1.0], "relevant_symbols": ["validate_token"]},
+    {"id": "ambiguous-retry", "query": "retry cache request", "vector": [0.5, 0.5, 0.0], "relevant_symbols": ["retry_request", "repair_cache"]},
+    {"id": "negative", "query": "render a user interface", "vector": [0.2, 0.2, 0.2], "relevant_symbols": []}
+  ]
+}
