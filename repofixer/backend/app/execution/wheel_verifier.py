@@ -568,9 +568,9 @@ class DockerVerifiedOfflineInstaller:
             "--tmpfs",
             f"/tmp:rw,noexec,nosuid,size={settings.tmpfs_size_mb}m",
             "-e",
-            "HOME=/tmp",
+            "HOME=/deps/.pip-tmp",
             "-e",
-            "TMPDIR=/tmp",
+            "TMPDIR=/deps/.pip-tmp",
             "-e",
             "PIP_NO_CACHE_DIR=1",
             "-e",
@@ -608,6 +608,10 @@ class DockerVerifiedOfflineInstaller:
         settings: DependencyProvisioningSettings,
     ) -> tuple[int, str, str, bool]:
         container_name = f"repofixer-inst-{uuid4().hex[:12]}"
+        pip_tmp_dir = staging_deps_dir / ".pip-tmp"
+        pip_tmp_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(staging_deps_dir, 0o777)
+        os.chmod(pip_tmp_dir, 0o777)
         cmd = self.build_install_args(
             container_name=container_name,
             manifest_dir=manifest_dir,
@@ -639,6 +643,9 @@ class DockerVerifiedOfflineInstaller:
             return 125, "", str(error) or "docker verified offline installer failed to start", False
         finally:
             DockerProvisioningRunner._force_remove_container(container_name)
+            shutil.rmtree(pip_tmp_dir, ignore_errors=True)
+            if staging_deps_dir.exists():
+                os.chmod(staging_deps_dir, 0o755)
 
 
 class VerifiedOfflineProvisioner:

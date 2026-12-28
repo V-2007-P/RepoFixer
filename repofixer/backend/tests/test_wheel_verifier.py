@@ -433,3 +433,43 @@ def test_10_real_docker_verified_offline_installation() -> None:
         assert (result.site_packages_path.parent / "metadata.json").is_file()
     finally:
         shutil.rmtree(test_root, ignore_errors=True)
+
+
+def test_11_offline_installer_restores_permissions_and_cleans_pip_tmp_on_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    import stat
+    from app.execution import wheel_verifier as wv_mod
+
+    manifest_dir = tmp_path / "manifest"
+    wheels_dir = tmp_path / "wheels"
+    staging_deps_dir = tmp_path / "site-packages"
+    manifest_dir.mkdir()
+    wheels_dir.mkdir()
+    staging_deps_dir.mkdir()
+    os.chmod(staging_deps_dir, 0o755)
+
+    observed_modes: list[int] = []
+
+    def _failing_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if cmd[:2] == ["docker", "run"]:
+            observed_modes.append(stat.S_IMODE(staging_deps_dir.stat().st_mode))
+            assert (staging_deps_dir / ".pip-tmp").is_dir()
+        return subprocess.CompletedProcess(cmd, 2, stdout="", stderr="simulated pip failure")
+
+    monkeypatch.setattr(wv_mod.subprocess, "run", _failing_run)
+    installer = DockerVerifiedOfflineInstaller()
+    rc, _, stderr, timed_out = installer.install_verified(
+        manifest_dir=manifest_dir,
+        verified_wheels_dir=wheels_dir,
+        staging_deps_dir=staging_deps_dir,
+        settings=DependencyProvisioningSettings(cache_root=tmp_path / "cache"),
+    )
+    assert rc == 2
+    assert timed_out is False
+    assert "simulated pip failure" in stderr
+    assert observed_modes == [0o777]
+    assert not (staging_deps_dir / ".pip-tmp").exists()
+    assert stat.S_IMODE(staging_deps_dir.stat().st_mode) == 0o755

@@ -8,7 +8,9 @@ import select
 import shutil
 import socket
 import socketserver
+import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -248,6 +250,23 @@ class AllowlistingEgressProxy:
 
 
 _PROXY_PORT = 8888
+_CONTAINER_DOWNLOAD_SCRIPT = """
+import os, pathlib, stat, subprocess, sys
+
+proc = subprocess.run([sys.executable, "-m", "pip", "download", *sys.argv[1:]])
+if proc.returncode != 0:
+    sys.exit(proc.returncode)
+
+wheels_dir = pathlib.Path("/wheels")
+for item in sorted(wheels_dir.iterdir(), key=lambda p: p.name):
+    if item.is_symlink() or not item.is_file() or not item.name.endswith(".whl"):
+        sys.stderr.write(f"Unexpected non-wheel or symlink artifact in download staging: {item.name}\\n")
+        sys.exit(2)
+    os.chmod(item, 0o444)
+    if stat.S_IMODE(item.stat().st_mode) & 0o222:
+        sys.stderr.write(f"Failed to clear write bits on wheel: {item.name}\\n")
+        sys.exit(2)
+""".strip()
 _CONTAINER_PROXY_SCRIPT = """
 import ipaddress, select, socket, socketserver, sys, threading
 
@@ -264,19 +283,21 @@ def is_ip_literal(h):
 def resolve_allowed(host, port):
     norm = host.strip().lower().rstrip(".")
     if not norm or port not in ALLOWED_PORTS or is_ip_literal(norm) or norm not in ALLOWED_HOSTS:
-        return None
+        return None, 403
     try:
         infos = socket.getaddrinfo(norm, port, type=socket.SOCK_STREAM)
     except OSError:
-        return None
+        return None, 502
     out = []
     for fam, _, _, _, sockaddr in infos:
         ip_str = sockaddr[0]
         ip_obj = ipaddress.ip_address(ip_str)
         if not ip_obj.is_global or ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_reserved:
-            return None
+            return None, 403
         out.append((fam, ip_str))
-    return out or None
+    if not out:
+        return None, 502
+    return out, 200
 
 class Srv(socketserver.ThreadingMixIn, socketserver.TCPServer):
     daemon_threads = True
@@ -303,9 +324,10 @@ class Handler(socketserver.BaseRequestHandler):
             except ValueError:
                 self.request.sendall(b"HTTP/1.1 400 Bad Request\\r\\nConnection: close\\r\\n\\r\\n")
                 return
-            targets = resolve_allowed(host, port)
+            targets, status_code = resolve_allowed(host, port)
             if not targets:
-                self.request.sendall(b"HTTP/1.1 403 Forbidden\\r\\nConnection: close\\r\\n\\r\\n")
+                reason = "Bad Gateway" if status_code == 502 else "Forbidden"
+                self.request.sendall(f"HTTP/1.1 {status_code} {reason}\\r\\nConnection: close\\r\\n\\r\\n".encode("ascii"))
                 return
             up = None
             for fam, ip_str in targets:
@@ -342,7 +364,10 @@ class Handler(socketserver.BaseRequestHandler):
         except OSError:
             return
 
-Srv(("0.0.0.0", 8888), Handler).serve_forever()
+srv = Srv(("0.0.0.0", 8888), Handler)
+sys.stdout.write("PROXY_READY\\n")
+sys.stdout.flush()
+srv.serve_forever()
 """.strip()
 
 
@@ -467,9 +492,8 @@ class DockerWheelDownloader:
             f"{safe_wheels}:/wheels:rw",
             settings.builder_image,
             "python3",
-            "-m",
-            "pip",
-            "download",
+            "-c",
+            _CONTAINER_DOWNLOAD_SCRIPT,
             "--only-binary=:all:",
             "--no-cache-dir",
             "--disable-pip-version-check",
@@ -520,7 +544,9 @@ class DockerWheelDownloader:
                 timeout=15,
                 env=env,
             )
-            time.sleep(0.25)
+            ready, diag = self._wait_for_proxy_ready(proxy_name, env=env)
+            if not ready:
+                return 125, "", diag, False
 
             cmd = self.build_download_args(
                 container_name=container_name,
@@ -559,6 +585,48 @@ class DockerWheelDownloader:
             self._force_remove_container(container_name)
             self._force_remove_container(proxy_name)
             self._force_remove_network(network_name)
+
+    @staticmethod
+    def _wait_for_proxy_ready(
+        proxy_name: str,
+        *,
+        env: dict[str, str],
+        timeout_seconds: float = 5.0,
+        poll_interval_seconds: float = 0.05,
+    ) -> tuple[bool, str]:
+        """Poll until the PyPI allowlist proxy container logs PROXY_READY or exits/times out."""
+        deadline = time.monotonic() + timeout_seconds
+        last_logs = ""
+        while True:
+            logs_proc = subprocess.run(
+                ["docker", "logs", proxy_name],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                env=env,
+            )
+            combined_logs = f"{logs_proc.stdout or ''}\n{logs_proc.stderr or ''}".strip()
+            if combined_logs:
+                last_logs = combined_logs
+            if "PROXY_READY" in (logs_proc.stdout or ""):
+                return True, ""
+
+            inspect_proc = subprocess.run(
+                ["docker", "inspect", "-f", "{{.State.Running}}", proxy_name],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                env=env,
+            )
+            if inspect_proc.returncode == 0 and inspect_proc.stdout.strip().lower() == "false":
+                return False, f"PyPI allowlist proxy exited before becoming ready: {last_logs or 'no output'}"[:500]
+
+            if time.monotonic() >= deadline:
+                return (
+                    False,
+                    f"PyPI allowlist proxy failed to become ready within {timeout_seconds:.1f}s: {last_logs or 'no output'}"[:500],
+                )
+            time.sleep(poll_interval_seconds)
 
     @staticmethod
     def _force_remove_container(container_name: str) -> None:
@@ -657,7 +725,8 @@ class IsolatedWheelDownloader:
         succeeded = False
         try:
             os.chmod(manifest_dir, 0o755)
-            os.chmod(staging_dir, 0o755)
+            # Container runs as 65534:65534 and writes downloaded wheels into /wheels:rw.
+            os.chmod(staging_dir, 0o777)
             (manifest_dir / "resolved-requirements.txt").write_text(
                 "\n".join(canonical_reqs) + "\n",
                 encoding="utf-8",
@@ -716,6 +785,27 @@ class IsolatedWheelDownloader:
                         message=f"Unexpected non-wheel or symlink artifact in download staging: {item.name}",
                         duration_seconds=duration,
                     )
+                mode = stat.S_IMODE(item.stat().st_mode)
+                # On Linux, container-finalized 0444 wheels have zero write bits (0o222).
+                # On macOS Docker Desktop (VirtioFS), container-created files map to host-owner 0o644,
+                # so reject any group/other write bits (0o022) while container script enforces 0o444 inside Linux.
+                disallowed_write_bits = 0o022 if sys.platform == "darwin" else 0o222
+                if mode & disallowed_write_bits:
+                    return WheelDownloadResult(
+                        status="failed",
+                        error_code="wheel_verification_failed",
+                        requirements_used=canonical_reqs,
+                        message=f"Downloaded wheel has unsafe writable permissions ({oct(mode)}): {item.name}",
+                        duration_seconds=duration,
+                    )
+                if not os.access(item, os.R_OK):
+                    return WheelDownloadResult(
+                        status="failed",
+                        error_code="wheel_verification_failed",
+                        requirements_used=canonical_reqs,
+                        message=f"Downloaded wheel is not readable by host: {item.name}",
+                        duration_seconds=duration,
+                    )
                 wheels.append(item)
 
             if not wheels:
@@ -740,3 +830,5 @@ class IsolatedWheelDownloader:
             shutil.rmtree(manifest_dir, ignore_errors=True)
             if not succeeded:
                 shutil.rmtree(staging_dir, ignore_errors=True)
+            elif staging_dir.exists():
+                os.chmod(staging_dir, 0o755)

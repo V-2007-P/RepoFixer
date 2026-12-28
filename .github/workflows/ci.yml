@@ -46,8 +46,11 @@ jobs:
           docker pull python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
 
       - name: Run complete backend pytest suite (unit + Docker integration)
+        env:
+          TMPDIR: ${{ runner.temp }}/tmp
         run: |
-          pytest -ra repofixer/backend/tests
+          mkdir -p "${{ runner.temp }}/tmp" "${{ runner.temp }}/pytest"
+          pytest -ra --basetemp="${{ runner.temp }}/pytest" repofixer/backend/tests
 
   frontend:
     name: Frontend (Next.js 15)

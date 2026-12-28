@@ -19,7 +19,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.core.config import DependencyProvisioningSettings, validate_trusted_docker_image
+from app.core.config import DependencyProvisioningSettings, validate_safe_host_directory, validate_trusted_docker_image
 from app.execution.dependencies import ManifestDiagnostic, ParsedDependencyManifest, canonicalize_requirements
 from app.execution.docker_runner import (
     format_missing_image_error,
@@ -136,13 +136,7 @@ class ProvisioningRunner(Protocol):
 
 
 def _validate_safe_host_dir(path: Path, label: str) -> Path:
-    if path.is_symlink() or not path.exists() or not path.is_dir():
-        raise ValueError(f"{label} must be an existing non-symlink directory")
-    resolved = path.resolve()
-    for blocked in (Path("/"), Path.home().resolve(), Path("/Volumes"), Path("/var/run"), Path("/private/var/run")):
-        if resolved == blocked or (blocked != Path("/") and resolved.is_relative_to(blocked)):
-            raise ValueError(f"{label} cannot reference sensitive host directories or external volumes")
-    return resolved
+    return validate_safe_host_directory(path, label)
 
 
 def _validate_allowed_index_url(url: str) -> str:

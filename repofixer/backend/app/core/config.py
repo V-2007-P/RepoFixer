@@ -52,6 +52,113 @@ def resolve_work_dir(platform_name: str | None = None) -> Path:
     return Path(tempfile.gettempdir())
 
 
+def _system_blocked_host_paths() -> tuple[Path, ...]:
+    """Return sensitive system directories (both raw and resolved) that may never be mounted."""
+    raw = (
+        Path("/"),
+        Path("/Volumes"),
+        Path("/var/run"),
+        Path("/private/var/run"),
+        Path("/run"),
+        Path("/etc"),
+        Path("/private/etc"),
+    )
+    resolved: list[Path] = []
+    for p in raw:
+        resolved.append(p)
+        if p.exists():
+            resolved.append(p.resolve())
+    return tuple(dict.fromkeys(resolved))
+
+
+def _resolve_github_actions_runner_temp() -> Path | None:
+    """Return the validated RUNNER_TEMP root (<home>/work/_temp) when running in GitHub Actions."""
+    if os.getenv("GITHUB_ACTIONS", "").strip().lower() != "true":
+        return None
+    raw = os.getenv("RUNNER_TEMP", "").strip()
+    if not raw:
+        return None
+    candidate = Path(raw)
+    if not candidate.is_absolute() or ".." in candidate.parts:
+        return None
+    if not candidate.exists() or not candidate.is_dir():
+        return None
+    lexical = Path(os.path.abspath(raw))
+    current = lexical
+    while True:
+        if current.is_symlink():
+            return None
+        if current == current.parent:
+            break
+        current = current.parent
+    resolved = candidate.resolve()
+    if lexical != resolved:
+        return None
+    home_resolved = Path.home().resolve()
+    system_blocked = (home_resolved, Path("/tmp"), Path("/private/tmp"), *_system_blocked_host_paths())
+    for blocked in system_blocked:
+        if resolved == blocked or (
+            blocked not in (Path("/"), home_resolved) and resolved.is_relative_to(blocked)
+        ):
+            return None
+    try:
+        rel_parts = resolved.relative_to(home_resolved).parts
+    except ValueError:
+        return None
+    if rel_parts != ("work", "_temp"):
+        return None
+    return resolved
+
+
+def validate_safe_host_directory(
+    path: Path,
+    label: str,
+    *,
+    require_absolute_no_traversal: bool = False,
+) -> Path:
+    """Validate that a host directory mounted into Docker is non-symlink and non-sensitive.
+
+    Note on TOCTOU: this performs path, symlink, and resolution checks before Docker
+    invokes the bind mount. A privileged or local attacker with write access to an
+    untrusted parent directory could still swap a component between validation and
+    `docker run`; callers must ensure parent directories are trusted and isolated.
+    """
+    if require_absolute_no_traversal and (not path.is_absolute() or ".." in path.parts):
+        raise ValueError(f"{label} must be an absolute path without traversal")
+    if path.is_symlink() or not path.exists() or not path.is_dir():
+        raise ValueError(f"{label} must be an existing non-symlink directory")
+
+    runner_temp = _resolve_github_actions_runner_temp()
+    lexical_is_runner_descendant = False
+    if runner_temp is not None:
+        lexical_path = Path(os.path.abspath(str(path)))
+        if lexical_path != runner_temp and lexical_path.is_relative_to(runner_temp):
+            current = lexical_path
+            while current != runner_temp and current != current.parent:
+                if current.is_symlink():
+                    raise ValueError(f"{label} must be an existing non-symlink directory")
+                current = current.parent
+            lexical_is_runner_descendant = True
+
+    resolved = path.resolve()
+    if runner_temp is not None and resolved == runner_temp:
+        raise ValueError(f"{label} cannot reference sensitive host directories or external volumes")
+    is_runner_temp_descendant = (
+        runner_temp is not None
+        and lexical_is_runner_descendant
+        and resolved != runner_temp
+        and resolved.is_relative_to(runner_temp)
+    )
+    home_resolved = Path.home().resolve()
+    forbidden = (home_resolved, *_system_blocked_host_paths())
+    for blocked in forbidden:
+        if blocked == home_resolved and is_runner_temp_descendant:
+            continue
+        if resolved == blocked or (blocked != Path("/") and resolved.is_relative_to(blocked)):
+            raise ValueError(f"{label} cannot reference sensitive host directories or external volumes")
+    return resolved
+
+
 # These anchors are intentionally independent of arbitrary external mounts so
 # repository workspaces stay on local/internal storage.
 INTERNAL_STATE_BASE = resolve_state_dir()

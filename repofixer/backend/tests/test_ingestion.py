@@ -128,14 +128,20 @@ def test_cleanup_rejects_unowned_and_forged_records(workspace_root: Path) -> Non
 
 
 def test_cleanup_handles_symlink_replacement_and_is_idempotent(workspace_root: Path) -> None:
+    target_dir = workspace_root.parent / "external-target"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    sentinel = target_dir / "keep.txt"
+    sentinel.write_text("preserve", encoding="utf-8")
+
     service = RepositoryIngestionService(IngestionSettings(workspace_root=workspace_root), RecordingGitClient())
     record = service.ingest(RepositoryRequest(repository_url="https://github.com/acme/example"))
     shutil.rmtree(record.workspace_path)
-    record.workspace_path.symlink_to("/Volumes/Untitled/tryAI", target_is_directory=True)
+    record.workspace_path.symlink_to(target_dir, target_is_directory=True)
 
     service.cleanup(record)
     assert not record.workspace_path.exists()
-    assert Path("/Volumes/Untitled/tryAI").exists()
+    assert target_dir.exists()
+    assert sentinel.read_text(encoding="utf-8") == "preserve"
     service.cleanup(record)
 
 

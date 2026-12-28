@@ -132,6 +132,8 @@ class ExecutionWorkspaceManager:
         workspace_root = self._settings.workspace_root
         workspace_root.mkdir(parents=True, exist_ok=True)
         isolated_dir = Path(tempfile.mkdtemp(prefix="exec-", dir=workspace_root)).resolve()
+        # Ensure non-root container UID 65534:65534 can traverse and read /workspace on Linux bind mounts.
+        os.chmod(isolated_dir, 0o755)
         operation_id = uuid4()
         self._owned_workspaces[operation_id] = isolated_dir
 
