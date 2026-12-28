@@ -348,3 +348,153 @@ def test_24_docker_image_pinning_and_trusted_repository_policy(tmp_path: Path) -
     sel = TestCommandSelection(supported=True, command_id="python_unittest", command=("python3", "-m", "unittest", "discover", "-s", "tests"))
     with pytest.raises(ValueError, match="pinned"):
         DockerTestRunner().build_docker_args(container_name="x", workspace_path=tmp_path, selection=sel, config=unpinned)
+
+
+def test_25_github_actions_runner_temp_allows_only_strict_descendants(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.execution.provisioner import _validate_safe_host_dir
+
+    fake_home = (tmp_path / "home" / "runner").resolve()
+    ssh_dir = fake_home / ".ssh"
+    runner_temp = fake_home / "work" / "_temp"
+    pytest_sub = runner_temp / "pytest" / "exec-123"
+    ssh_dir.mkdir(parents=True)
+    pytest_sub.mkdir(parents=True)
+    symlink_escape = runner_temp / "escape"
+    symlink_escape.symlink_to(ssh_dir)
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.setenv("RUNNER_TEMP", str(runner_temp))
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+
+    runner = DockerTestRunner()
+    sel = TestCommandSelection(supported=True, command_id="python_unittest", command=("python3", "-m", "unittest", "discover", "-s", "tests"))
+
+    # Without GITHUB_ACTIONS=true, RUNNER_TEMP descendants under Path.home() remain rejected.
+    with pytest.raises(ValidationError, match="sensitive host directories"):
+        DockerExecutionConfig(trusted_wheelhouse_path=pytest_sub)
+    with pytest.raises(ValueError, match="sensitive host directories"):
+        runner.build_docker_args(container_name="x", workspace_path=pytest_sub, selection=sel, config=DockerExecutionConfig())
+    with pytest.raises(ValueError, match="sensitive host directories"):
+        _validate_safe_host_dir(pytest_sub, "manifest_dir")
+
+    # With GITHUB_ACTIONS=true, strict descendants of RUNNER_TEMP are permitted.
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    cfg = DockerExecutionConfig(
+        trusted_wheelhouse_path=pytest_sub,
+        provisioned_env_path=pytest_sub,
+        repo_metadata_path=pytest_sub,
+    )
+    assert cfg.trusted_wheelhouse_path == pytest_sub.resolve()
+    args = runner.build_docker_args(container_name="x", workspace_path=pytest_sub, selection=sel, config=cfg)
+    assert f"{pytest_sub.resolve()}:/workspace:rw" in args
+    assert _validate_safe_host_dir(pytest_sub, "manifest_dir") == pytest_sub.resolve()
+
+    # The RUNNER_TEMP root itself, actual home, .ssh, and symlink escapes remain rejected.
+    for blocked_path in (runner_temp, fake_home, ssh_dir):
+        with pytest.raises(ValidationError, match="sensitive host directories"):
+            DockerExecutionConfig(trusted_wheelhouse_path=blocked_path)
+        with pytest.raises(ValueError, match="sensitive host directories"):
+            runner.build_docker_args(container_name="x", workspace_path=blocked_path, selection=sel, config=DockerExecutionConfig())
+        with pytest.raises(ValueError, match="sensitive host directories"):
+            _validate_safe_host_dir(blocked_path, "manifest_dir")
+
+    with pytest.raises(ValidationError, match="non-symlink"):
+        DockerExecutionConfig(trusted_wheelhouse_path=symlink_escape)
+    with pytest.raises(ValueError, match="non-symlink"):
+        runner.build_docker_args(container_name="x", workspace_path=symlink_escape, selection=sel, config=DockerExecutionConfig())
+    with pytest.raises(ValueError, match="non-symlink"):
+        _validate_safe_host_dir(symlink_escape, "manifest_dir")
+
+    # System paths remain rejected even if RUNNER_TEMP points to one.
+    etc_path = Path("/etc").resolve()
+    if etc_path.exists() and etc_path.is_dir() and not etc_path.is_symlink():
+        monkeypatch.setenv("RUNNER_TEMP", str(etc_path))
+        with pytest.raises(ValidationError, match="sensitive host directories"):
+            DockerExecutionConfig(trusted_wheelhouse_path=etc_path)
+        with pytest.raises(ValueError, match="sensitive host directories"):
+            _validate_safe_host_dir(etc_path, "manifest_dir")
+
+    # Sensitive home subdirs (.ssh/temp, .config/temp) and arbitrary /tmp cannot be used as RUNNER_TEMP.
+    ssh_temp = ssh_dir / "temp"
+    ssh_temp_sub = ssh_temp / "sub"
+    config_temp = fake_home / ".config" / "temp"
+    config_temp_sub = config_temp / "sub"
+    unrelated_temp = fake_home / "other" / "temp"
+    unrelated_temp_sub = unrelated_temp / "sub"
+    arb_tmp = tmp_path / "arb_tmp"
+    arb_tmp_sub = arb_tmp / "sub"
+    for d in (ssh_temp_sub, config_temp_sub, unrelated_temp_sub, arb_tmp_sub):
+        d.mkdir(parents=True)
+
+    for bad_runner_temp, bad_child in (
+        (ssh_temp, ssh_temp_sub),
+        (config_temp, config_temp_sub),
+        (unrelated_temp, unrelated_temp_sub),
+    ):
+        monkeypatch.setenv("RUNNER_TEMP", str(bad_runner_temp))
+        with pytest.raises(ValidationError, match="sensitive host directories"):
+            DockerExecutionConfig(trusted_wheelhouse_path=bad_child)
+        with pytest.raises(ValueError, match="sensitive host directories"):
+            runner.build_docker_args(container_name="x", workspace_path=bad_child, selection=sel, config=DockerExecutionConfig())
+        with pytest.raises(ValueError, match="sensitive host directories"):
+            _validate_safe_host_dir(bad_child, "manifest_dir")
+
+    # Arbitrary /tmp substitute is rejected by _resolve_github_actions_runner_temp (not treated as runner temp).
+    from app.core.config import _resolve_github_actions_runner_temp
+
+    for bad_root in (arb_tmp, Path("/tmp"), ssh_temp, config_temp, fake_home):
+        monkeypatch.setenv("RUNNER_TEMP", str(bad_root))
+        assert _resolve_github_actions_runner_temp() is None
+
+    for sys_dir in (Path("/run"), Path("/var/run").resolve(), Path("/Volumes")):
+        if sys_dir.exists() and sys_dir.is_dir() and not sys_dir.is_symlink():
+            with pytest.raises(ValidationError, match="sensitive host directories"):
+                DockerExecutionConfig(trusted_wheelhouse_path=sys_dir)
+            with pytest.raises(ValueError, match="sensitive host directories"):
+                _validate_safe_host_dir(sys_dir, "manifest_dir")
+
+    # Intermediate symlink escape: RUNNER_TEMP/symlink/child pointing outside RUNNER_TEMP must be rejected.
+    external_dir = (tmp_path / "external_host_dir").resolve()
+    external_child = external_dir / "child"
+    external_child.mkdir(parents=True)
+    intermediate_link = runner_temp / "ext_link"
+    intermediate_link.symlink_to(external_dir)
+    escaped_child = intermediate_link / "child"
+
+    monkeypatch.setenv("RUNNER_TEMP", str(runner_temp))
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    with pytest.raises(ValidationError, match="non-symlink"):
+        DockerExecutionConfig(trusted_wheelhouse_path=escaped_child)
+    with pytest.raises(ValueError, match="non-symlink"):
+        runner.build_docker_args(container_name="x", workspace_path=escaped_child, selection=sel, config=DockerExecutionConfig())
+    with pytest.raises(ValueError, match="non-symlink"):
+        _validate_safe_host_dir(escaped_child, "manifest_dir")
+
+    # External symlink alias into RUNNER_TEMP: /.../alias/pytest/child must be rejected.
+    external_alias = tmp_path / "runner-alias"
+    external_alias.symlink_to(runner_temp)
+    aliased_child = external_alias / "pytest" / "exec-123"
+    assert aliased_child.is_dir() and not aliased_child.is_symlink()
+    with pytest.raises(ValidationError, match="sensitive host directories"):
+        DockerExecutionConfig(trusted_wheelhouse_path=aliased_child)
+    with pytest.raises(ValueError, match="sensitive host directories"):
+        runner.build_docker_args(container_name="x", workspace_path=aliased_child, selection=sel, config=DockerExecutionConfig())
+    with pytest.raises(ValueError, match="sensitive host directories"):
+        _validate_safe_host_dir(aliased_child, "manifest_dir")
+
+    # RUNNER_TEMP with a symlinked parent directory (/.../work-alias/_temp -> <home>/work/_temp) must be rejected.
+    work_alias = tmp_path / "work-alias"
+    work_alias.symlink_to(fake_home / "work")
+    aliased_runner_temp = work_alias / "_temp"
+    aliased_runner_child = aliased_runner_temp / "pytest" / "exec-123"
+    monkeypatch.setenv("RUNNER_TEMP", str(aliased_runner_temp))
+    assert _resolve_github_actions_runner_temp() is None
+    with pytest.raises(ValidationError, match="sensitive host directories"):
+        DockerExecutionConfig(trusted_wheelhouse_path=aliased_runner_child)
+    with pytest.raises(ValueError, match="sensitive host directories"):
+        runner.build_docker_args(container_name="x", workspace_path=aliased_runner_child, selection=sel, config=DockerExecutionConfig())
+    with pytest.raises(ValueError, match="sensitive host directories"):
+        _validate_safe_host_dir(aliased_runner_child, "manifest_dir")

@@ -9,7 +9,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.agents.models import CandidatePatch
-from app.core.config import DEFAULT_PINNED_PYTHON_IMAGE, validate_trusted_docker_image
+from app.core.config import DEFAULT_PINNED_PYTHON_IMAGE, validate_safe_host_directory, validate_trusted_docker_image
 
 FailureCategory = Literal[
     "none",
@@ -94,24 +94,11 @@ class DockerExecutionConfig(BaseModel):
     def safe_readonly_host_directory(cls, value: Path | None) -> Path | None:
         if value is None:
             return None
-        if not value.is_absolute() or ".." in value.parts:
-            raise ValueError("mounted directory path must be an absolute path without traversal")
-        if value.is_symlink() or not value.exists() or not value.is_dir():
-            raise ValueError("mounted directory path must be an existing non-symlink directory")
-        resolved = value.resolve()
-        forbidden = (
-            Path("/"),
-            Path.home().resolve(),
-            Path("/Volumes"),
-            Path("/var/run"),
-            Path("/private/var/run"),
-            Path("/etc"),
-            Path("/private/etc"),
+        return validate_safe_host_directory(
+            value,
+            "mounted directory path",
+            require_absolute_no_traversal=True,
         )
-        for blocked in forbidden:
-            if resolved == blocked or (blocked != Path("/") and resolved.is_relative_to(blocked)):
-                raise ValueError("mounted directory path cannot reference sensitive host directories")
-        return resolved
 
 
 class ExecutionRequest(BaseModel):

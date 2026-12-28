@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Protocol
 from uuid import uuid4
 
-from app.core.config import validate_trusted_docker_image
+from app.core.config import validate_safe_host_directory, validate_trusted_docker_image
 from app.execution.command_selector import ALLOWED_TEST_COMMANDS, is_allowed_test_command
 from app.execution.models import DockerExecutionConfig, TestCommandSelection, TestExecutionResult
 from app.rag.embeddings import contains_suspected_secret
@@ -82,12 +82,7 @@ class DockerTestRunner:
             raise ValueError("refusing to run unapproved or unsupported test command")
         validate_trusted_docker_image(config.image)
 
-        if workspace_path.is_symlink():
-            raise ValueError("workspace_path must not be a symlink")
-        resolved_workspace = workspace_path.resolve()
-        for blocked in (Path("/"), Path.home().resolve(), Path("/Volumes"), Path("/var/run"), Path("/private/var/run")):
-            if resolved_workspace == blocked or (blocked != Path("/") and resolved_workspace.is_relative_to(blocked)):
-                raise ValueError("workspace_path cannot reference sensitive host directories or external volumes")
+        resolved_workspace = validate_safe_host_directory(workspace_path, "workspace_path")
         args = [
             "docker",
             "run",
@@ -130,29 +125,15 @@ class DockerTestRunner:
         if config.read_only_root:
             args.append("--read-only")
         if config.trusted_wheelhouse_path is not None:
-            wheelhouse = config.trusted_wheelhouse_path
-            if wheelhouse.is_symlink() or not wheelhouse.is_dir():
-                raise ValueError("trusted_wheelhouse_path must be a non-symlink directory")
-            args.extend(["-v", f"{wheelhouse.resolve()}:/wheelhouse:ro"])
+            resolved_wheelhouse = validate_safe_host_directory(config.trusted_wheelhouse_path, "trusted_wheelhouse_path")
+            args.extend(["-v", f"{resolved_wheelhouse}:/wheelhouse:ro"])
         pythonpath_entries: list[str] = []
         if config.provisioned_env_path is not None:
-            deps_dir = config.provisioned_env_path
-            if deps_dir.is_symlink() or not deps_dir.is_dir():
-                raise ValueError("provisioned_env_path must be a non-symlink directory")
-            resolved_deps = deps_dir.resolve()
-            for blocked in (Path("/"), Path.home().resolve(), Path("/Volumes"), Path("/var/run"), Path("/private/var/run")):
-                if resolved_deps == blocked or (blocked != Path("/") and resolved_deps.is_relative_to(blocked)):
-                    raise ValueError("provisioned_env_path cannot reference sensitive host directories or external volumes")
+            resolved_deps = validate_safe_host_directory(config.provisioned_env_path, "provisioned_env_path")
             args.extend(["-v", f"{resolved_deps}:/opt/repofixer-deps:ro"])
             pythonpath_entries.append("/opt/repofixer-deps")
         if config.repo_metadata_path is not None:
-            meta_dir = config.repo_metadata_path
-            if meta_dir.is_symlink() or not meta_dir.is_dir():
-                raise ValueError("repo_metadata_path must be a non-symlink directory")
-            resolved_meta = meta_dir.resolve()
-            for blocked in (Path("/"), Path.home().resolve(), Path("/Volumes"), Path("/var/run"), Path("/private/var/run")):
-                if resolved_meta == blocked or (blocked != Path("/") and resolved_meta.is_relative_to(blocked)):
-                    raise ValueError("repo_metadata_path cannot reference sensitive host directories or external volumes")
+            resolved_meta = validate_safe_host_directory(config.repo_metadata_path, "repo_metadata_path")
             args.extend(["-v", f"{resolved_meta}:/opt/repofixer-repo-meta:ro"])
             pythonpath_entries.append("/opt/repofixer-repo-meta")
         if config.include_src_pythonpath:
