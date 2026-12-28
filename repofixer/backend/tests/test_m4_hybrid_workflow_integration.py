@@ -6,6 +6,7 @@ import base64
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -197,7 +198,9 @@ class _FakeDownloadRunner:
             raise self.raise_exc
         if self.exit_code == 0 and not self.timed_out:
             for whl in self.wheels:
-                shutil.copy2(whl, staging_wheels_dir / whl.name)
+                dest = staging_wheels_dir / whl.name
+                shutil.copy2(whl, dest)
+                os.chmod(dest, 0o444)
         return self.exit_code, "", self.stderr, self.timed_out
 
 

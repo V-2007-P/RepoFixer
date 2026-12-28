@@ -172,7 +172,13 @@ def test_8_to_12_docker_security_controls_and_limits_enforced(tmp_path: Path) ->
     assert "--cpus 1.0" in joined
     assert "--pids-limit 64" in joined
     assert "/var/run/docker.sock" not in joined
-    assert str(Path.home()) not in joined
+    mount_specs = [args[idx + 1] for idx, tok in enumerate(args) if tok == "-v" and idx + 1 < len(args)]
+    assert mount_specs == [f"{tmp_path.resolve()}:/workspace:rw"]
+    home_resolved = Path.home().resolve()
+    for spec in mount_specs:
+        host_src = Path(spec.split(":", 1)[0]).resolve()
+        assert host_src != home_resolved
+        assert host_src == tmp_path.resolve()
     assert "/Volumes/" not in joined
     assert "GEMINI_API_KEY" not in joined
     assert "GITHUB_TOKEN" not in joined

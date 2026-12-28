@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import socket
 from pathlib import Path
@@ -76,7 +77,9 @@ class _FakeDownloadRunner:
             raise self.raise_error
         if self.exit_code == 0 and not self.timed_out:
             for fname in self.create_files:
-                (staging_wheels_dir / fname).write_bytes(b"wheel-bytes")
+                dest = staging_wheels_dir / fname
+                dest.write_bytes(b"wheel-bytes")
+                os.chmod(dest, 0o444)
         return self.exit_code, self.stdout, self.stderr, self.timed_out
 
 
@@ -352,43 +355,81 @@ def test_4_real_docker_internal_network_pypi_download_and_bypass_block(tmp_path:
         shutil.rmtree(cache_root, ignore_errors=True)
 
 
-def test_5_staging_permission_restoration_and_cleanup(tmp_path: Path) -> None:
+def test_5_staging_permission_restoration_and_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import os
     import stat
+    from app.execution import wheel_downloader as wd_mod
 
     class _RecordingRunner:
-        def __init__(self, *, succeed: bool) -> None:
+        def __init__(self, *, succeed: bool, wheel_mode: int = 0o444) -> None:
             self.succeed = succeed
+            self.wheel_mode = wheel_mode
             self.observed_mode: int | None = None
+            self.in_runner = False
 
         def download(self, *, manifest_dir: Path, staging_wheels_dir: Path, proxy_url: str, settings: DependencyProvisioningSettings) -> tuple[int, str, str, bool]:
-            self.observed_mode = stat.S_IMODE(staging_wheels_dir.stat().st_mode)
-            if self.succeed:
-                whl = staging_wheels_dir / "six-1.17.0-py2.py3-none-any.whl"
-                whl.write_bytes(b"wheel-bytes")
-                os.chmod(whl, 0o666)
-                return 0, "ok", "", False
-            return 1, "", "boom", False
+            self.in_runner = True
+            try:
+                self.observed_mode = stat.S_IMODE(staging_wheels_dir.stat().st_mode)
+                if self.succeed:
+                    whl = staging_wheels_dir / "six-1.17.0-py2.py3-none-any.whl"
+                    whl.write_bytes(b"wheel-bytes")
+                    os.chmod(whl, self.wheel_mode)
+                    return 0, "ok", "", False
+                return 1, "", "boom", False
+            finally:
+                self.in_runner = False
 
     cache_root = tmp_path / "cache"
     settings = DependencyProvisioningSettings(cache_root=cache_root, allow_network_provisioning=True)
 
-    ok_runner = _RecordingRunner(succeed=True)
+    # Confirm the host does not call os.chmod on container-owned wheel files.
+    real_chmod = os.chmod
+    host_chmod_targets: list[Path] = []
+    active_runner: _RecordingRunner | None = None
+
+    def _tracking_chmod(target: Path | str, mode: int) -> None:
+        if active_runner is None or not active_runner.in_runner:
+            host_chmod_targets.append(Path(target))
+        real_chmod(target, mode)
+
+    monkeypatch.setattr(os, "chmod", _tracking_chmod)
+
+    ok_runner = _RecordingRunner(succeed=True, wheel_mode=0o444)
+    active_runner = ok_runner
     ok_res = IsolatedWheelDownloader(settings=settings, runner=ok_runner).download(_parsed(("six==1.17.0",)))
     assert ok_res.status == "downloaded"
     assert ok_runner.observed_mode == 0o777
     assert ok_res.staging_dir is not None
     assert stat.S_IMODE(ok_res.staging_dir.stat().st_mode) == 0o755
-    assert stat.S_IMODE(ok_res.wheel_paths[0].stat().st_mode) == 0o644
+    assert stat.S_IMODE(ok_res.wheel_paths[0].stat().st_mode) == 0o444
+    assert ok_res.wheel_paths[0].read_bytes() == b"wheel-bytes"
+    assert ok_res.wheel_paths[0] not in host_chmod_targets
     assert stat.S_IMODE(cache_root.stat().st_mode) != 0o777
 
+    # Writable wheel artifacts must be rejected with wheel_verification_failed and staging cleaned up.
+    writable_runner = _RecordingRunner(succeed=True, wheel_mode=0o666)
+    active_runner = writable_runner
+    writable_res = IsolatedWheelDownloader(settings=settings, runner=writable_runner).download(_parsed(("six==1.17.0",)))
+    assert writable_res.status == "failed"
+    assert writable_res.error_code == "wheel_verification_failed"
+    assert "unsafe writable permissions" in writable_res.message
+
+    # On Linux, even owner-writable 0o644 must be rejected.
+    monkeypatch.setattr(wd_mod.sys, "platform", "linux")
+    linux_writable_runner = _RecordingRunner(succeed=True, wheel_mode=0o644)
+    active_runner = linux_writable_runner
+    linux_writable_res = IsolatedWheelDownloader(settings=settings, runner=linux_writable_runner).download(_parsed(("six==1.17.0",)))
+    assert linux_writable_res.status == "failed"
+    assert linux_writable_res.error_code == "wheel_verification_failed"
+    assert "unsafe writable permissions" in linux_writable_res.message
+
     fail_runner = _RecordingRunner(succeed=False)
+    active_runner = fail_runner
     fail_res = IsolatedWheelDownloader(settings=settings, runner=fail_runner).download(_parsed(("six==1.17.0",)))
     assert fail_res.status == "failed"
     assert fail_runner.observed_mode == 0o777
-    assert not list(cache_root.glob(".dl-wheels-*")) or all(
-        p == ok_res.staging_dir for p in cache_root.glob(".dl-wheels-*")
-    )
+    assert all(p == ok_res.staging_dir for p in cache_root.glob(".dl-wheels-*"))
 
 
 def test_6_proxy_readiness_failure_and_dns_502_distinction(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

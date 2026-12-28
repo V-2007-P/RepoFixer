@@ -8,7 +8,9 @@ import select
 import shutil
 import socket
 import socketserver
+import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -248,6 +250,23 @@ class AllowlistingEgressProxy:
 
 
 _PROXY_PORT = 8888
+_CONTAINER_DOWNLOAD_SCRIPT = """
+import os, pathlib, stat, subprocess, sys
+
+proc = subprocess.run([sys.executable, "-m", "pip", "download", *sys.argv[1:]])
+if proc.returncode != 0:
+    sys.exit(proc.returncode)
+
+wheels_dir = pathlib.Path("/wheels")
+for item in sorted(wheels_dir.iterdir(), key=lambda p: p.name):
+    if item.is_symlink() or not item.is_file() or not item.name.endswith(".whl"):
+        sys.stderr.write(f"Unexpected non-wheel or symlink artifact in download staging: {item.name}\\n")
+        sys.exit(2)
+    os.chmod(item, 0o444)
+    if stat.S_IMODE(item.stat().st_mode) & 0o222:
+        sys.stderr.write(f"Failed to clear write bits on wheel: {item.name}\\n")
+        sys.exit(2)
+""".strip()
 _CONTAINER_PROXY_SCRIPT = """
 import ipaddress, select, socket, socketserver, sys, threading
 
@@ -473,9 +492,8 @@ class DockerWheelDownloader:
             f"{safe_wheels}:/wheels:rw",
             settings.builder_image,
             "python3",
-            "-m",
-            "pip",
-            "download",
+            "-c",
+            _CONTAINER_DOWNLOAD_SCRIPT,
             "--only-binary=:all:",
             "--no-cache-dir",
             "--disable-pip-version-check",
@@ -767,6 +785,27 @@ class IsolatedWheelDownloader:
                         message=f"Unexpected non-wheel or symlink artifact in download staging: {item.name}",
                         duration_seconds=duration,
                     )
+                mode = stat.S_IMODE(item.stat().st_mode)
+                # On Linux, container-finalized 0444 wheels have zero write bits (0o222).
+                # On macOS Docker Desktop (VirtioFS), container-created files map to host-owner 0o644,
+                # so reject any group/other write bits (0o022) while container script enforces 0o444 inside Linux.
+                disallowed_write_bits = 0o022 if sys.platform == "darwin" else 0o222
+                if mode & disallowed_write_bits:
+                    return WheelDownloadResult(
+                        status="failed",
+                        error_code="wheel_verification_failed",
+                        requirements_used=canonical_reqs,
+                        message=f"Downloaded wheel has unsafe writable permissions ({oct(mode)}): {item.name}",
+                        duration_seconds=duration,
+                    )
+                if not os.access(item, os.R_OK):
+                    return WheelDownloadResult(
+                        status="failed",
+                        error_code="wheel_verification_failed",
+                        requirements_used=canonical_reqs,
+                        message=f"Downloaded wheel is not readable by host: {item.name}",
+                        duration_seconds=duration,
+                    )
                 wheels.append(item)
 
             if not wheels:
@@ -793,6 +832,3 @@ class IsolatedWheelDownloader:
                 shutil.rmtree(staging_dir, ignore_errors=True)
             elif staging_dir.exists():
                 os.chmod(staging_dir, 0o755)
-                for item in staging_dir.iterdir():
-                    if item.is_file():
-                        os.chmod(item, 0o644)
